@@ -1,0 +1,871 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#0d0b2b">
+<title>Stickman Splash</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden; position: fixed; inset: 0;
+    background: #0d0b2b; color: #eef0ff; touch-action: none; overscroll-behavior: none;
+    -webkit-user-select: none; user-select: none; -webkit-touch-callout: none;
+    font-family: "Trebuchet MS", "Comic Sans MS", system-ui, sans-serif;
+  }
+  canvas { display: block; position: absolute; top: 0; left: 0; touch-action: none; }
+  #safe { position: fixed; visibility: hidden; pointer-events: none;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  .screen {
+    position: absolute; inset: 0; display: flex; overflow-y: auto; padding: 16px;
+    background: rgba(10, 8, 36, .62); touch-action: pan-y; z-index: 2;
+  }
+  .screen.hidden { display: none; }
+  .card {
+    margin: auto; text-align: center; width: 100%; max-width: 420px; padding: 22px 20px;
+    background: rgba(34, 24, 78, .94); border: 3px solid #8d7ae0; border-radius: 24px;
+    box-shadow: 0 12px 40px rgba(0,0,0,.45);
+  }
+  h1 { font-size: clamp(30px, 9vw, 48px); color: #ffe53b; text-shadow: 0 4px 0 #6b3fa8; line-height: 1.05; }
+  h2 { font-size: 28px; color: #ffe53b; }
+  p { margin-top: 12px; font-size: 16px; line-height: 1.4; }
+  .big { font-size: 58px; font-weight: bold; color: #fff6a8; line-height: 1.1; margin-top: 8px; }
+  .soft { color: #bdb6ee; font-size: 14px; }
+  button.play {
+    margin-top: 18px; font: bold 20px inherit; font-family: inherit; color: #221850; background: #ffe53b;
+    border: 0; border-radius: 40px; padding: 13px 38px; cursor: pointer; box-shadow: 0 5px 0 #c99a00;
+  }
+  button.play:active { transform: translateY(3px); box-shadow: 0 2px 0 #c99a00; }
+  button:focus-visible { outline: 3px solid #fff; outline-offset: 3px; }
+  #mute {
+    position: absolute; z-index: 3; right: calc(10px + env(safe-area-inset-right));
+    bottom: calc(10px + env(safe-area-inset-bottom)); width: 44px; height: 44px; border-radius: 50%;
+    border: 2px solid #8d7ae0; background: rgba(20,14,55,.8); color: #eef0ff; font: bold 11px sans-serif; cursor: pointer;
+  }
+  @media (max-height: 420px) {
+    .card { padding: 12px 18px; }
+    h1 { font-size: 30px; }
+    p { margin-top: 6px; font-size: 14px; }
+    .big { font-size: 38px; margin-top: 0; }
+    button.play { margin-top: 10px; padding: 9px 32px; }
+  }
+</style>
+</head>
+<body>
+<canvas id="game" aria-label="Stickman Splash game"></canvas>
+<div id="safe"></div>
+
+<div id="start" class="screen">
+  <div class="card">
+    <h1>Stickman<br>Splash</h1>
+    <p>Hold to splash, drag up or down to aim (Space + arrow keys), and hit targets before the tank runs dry!</p>
+    <p class="soft">Best score: <span id="startBest">0</span></p>
+    <button class="play" id="playBtn" type="button">Play</button>
+  </div>
+</div>
+
+<div id="over" class="screen hidden">
+  <div class="card">
+    <h2 id="overTitle">Ahhh... relief!</h2>
+    <div class="big" id="finalScore">0</div>
+    <p id="breakdown"></p>
+    <p>Best score: <strong id="finalBest">0</strong></p>
+    <button class="play" id="againBtn" type="button">Play Again</button>
+  </div>
+</div>
+
+<button id="mute" type="button" aria-label="Toggle sound">SFX</button>
+
+<script>
+"use strict";
+
+/* ---------- Constants ---------- */
+const G = 9.8;               // gravity, m/s^2
+const STEP = 1 / 120;        // fixed physics step
+const WAIST_X = 0.3, WAIST_Y = 1.15;
+const MIN_ANGLE = 5, MAX_ANGLE = 75;
+const DRAIN = 8.5;           // meter percent per second
+const EMIT_RATE = 110;       // droplets per second
+const HITS_NEEDED = 40;      // droplets needed to score a target
+const BEST_KEY = "stickmanSplashBest";
+
+/* ---------- DOM ---------- */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const safeEl = document.getElementById("safe");
+const startEl = document.getElementById("start");
+const overEl = document.getElementById("over");
+const muteBtn = document.getElementById("mute");
+
+/* ---------- Storage (safe if blocked) ---------- */
+function loadBest() {
+  try { return Math.max(0, parseInt(localStorage.getItem(BEST_KEY), 10) || 0); }
+  catch (e) { return 0; }
+}
+function saveBest(v) {
+  try { localStorage.setItem(BEST_KEY, String(v)); } catch (e) { /* storage unavailable: keep in memory */ }
+}
+
+/* ---------- Audio ---------- */
+let audio = null, master = null, streamGain = null, streamFilter = null;
+let muted = false, lastPlink = 0;
+
+function initAudio() {
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return;
+  if (!audio) {
+    audio = new AC();
+    master = audio.createGain();
+    master.gain.value = muted ? 0 : 0.6;
+    master.connect(audio.destination);
+    const buf = audio.createBuffer(1, audio.sampleRate * 2, audio.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < data.length; i++) data[i] = Math.random() * 2 - 1;
+    const noise = audio.createBufferSource();
+    noise.buffer = buf;
+    noise.loop = true;
+    streamFilter = audio.createBiquadFilter();
+    streamFilter.type = "bandpass";
+    streamFilter.frequency.value = 1800;
+    streamFilter.Q.value = 1.2;
+    streamGain = audio.createGain();
+    streamGain.gain.value = 0;
+    noise.connect(streamFilter);
+    streamFilter.connect(streamGain);
+    streamGain.connect(master);
+    noise.start();
+  }
+  if (audio.state !== "running") audio.resume().catch(() => {});
+}
+
+function tone(freq, endFreq, dur, type, vol, delay) {
+  if (!audio || muted) return;
+  const t = audio.currentTime + (delay || 0);
+  const o = audio.createOscillator(), g = audio.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(freq, t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(30, endFreq), t + dur);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.015);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g);
+  g.connect(master);
+  o.start(t);
+  o.stop(t + dur + 0.02);
+}
+
+function setStreamSound(on, pressure) {
+  if (!audio) return;
+  streamGain.gain.setTargetAtTime(on ? 0.07 + pressure * 0.08 : 0, audio.currentTime, 0.04);
+  streamFilter.frequency.setTargetAtTime(1200 + pressure * 1600 + Math.random() * 300, audio.currentTime, 0.05);
+}
+
+const sfx = {
+  plink() {
+    if (!audio || audio.currentTime - lastPlink < 0.09) return;
+    lastPlink = audio.currentTime;
+    const f = 500 + Math.random() * 700;
+    tone(f, f * 1.8, 0.06, "sine", 0.08);
+  },
+  hit() { [523, 659, 784, 1047].forEach((f, i) => tone(f, f, 0.14, "triangle", 0.25, i * 0.07)); },
+  relief() {
+    tone(620, 170, 1.3, "sine", 0.3);
+    tone(930, 250, 1.1, "triangle", 0.08, 0.05);
+    for (let i = 0; i < 7; i++) tone(180 + (i % 2) * 70, 160, 0.09, "square", 0.07, 0.25 + i * 0.1);
+  },
+  over() { [392, 330, 262, 523].forEach((f, i) => tone(f, f * 0.98, 0.2, "triangle", 0.22, i * 0.15)); },
+  click() { tone(300, 700, 0.1, "square", 0.12); }
+};
+
+/* ---------- Game state ---------- */
+let W = 0, H = 0, DPR = 1, groundY = 0, marginX = 0;
+let safe = { t: 0, r: 0, b: 0, l: 0 };
+let state = "start";         // start | playing | ending | over
+let best = loadBest();
+let meter, angle, clock, windNow, windGoal, windTimer;
+let farthest, bonus, hits, newBestShown, emitAcc, endTimer, reliefStarted;
+let drops = [], splashes = [], popups = [], targets = [];
+let burstId = 0, wasPouring = false;
+let camW = 11, camH = 5, scale = 40; // scale: vertical and sprite px per metre
+let sx = 40, originX = 0, objK = 1; // horizontal px per metre, x origin, target size
+let pointerId = null, lastPointerY = 0;
+let spaceHeld = false, upHeld = false, downHeld = false;
+let time = 0, overSince = 0;
+let stars = [], skyGradient = null;
+
+const TARGET_TYPES = [
+  { kind: "bucket", name: "Bucket", w: 1.3, h: 1.15, points: 50,  min: 4,    max: 7 },
+  { kind: "pot",    name: "Pot",    w: 1.2, h: 1.0,  points: 100, min: 8.5,  max: 11.5 },
+  { kind: "can",    name: "Can",    w: 0.85, h: 1.0, points: 150, min: 13,   max: 16.5 }
+];
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+
+function makeTarget(type) {
+  return { type, x: rand(type.min, type.max), wet: 0, wait: 0, wobble: 0, grow: 0 };
+}
+
+function resetGame() {
+  meter = 100; angle = 40; clock = 0;
+  windNow = rand(-1.2, 1.2); windGoal = windNow; windTimer = 3;
+  farthest = 0; bonus = 0; hits = 0; newBestShown = false;
+  emitAcc = 0; endTimer = 0; reliefStarted = false; wasPouring = false;
+  drops = []; splashes = []; popups = [];
+  targets = TARGET_TYPES.map(makeTarget);
+  camW = 11; camH = 5;
+}
+
+function pressure() { return 0.5 + 0.5 * Math.sin(clock * Math.PI * 2 / 3.4 - Math.PI / 2); }
+function launchSpeed() { return 6 + pressure() * 6; }
+function score() { return Math.round(farthest * 10) + bonus; }
+function holding() { return pointerId !== null || spaceHeld; }
+
+function releaseInputs() { pointerId = null; spaceHeld = false; upHeld = false; downHeld = false; }
+
+function goFullScreen() {
+  const el = document.documentElement;
+  if (!window.matchMedia("(pointer: coarse)").matches || document.fullscreenElement || !el.requestFullscreen) return;
+  try { el.requestFullscreen().catch(() => {}); } catch (e) { /* not allowed here: play in the page */ }
+}
+
+function startGame() {
+  goFullScreen();
+  initAudio();
+  sfx.click();
+  releaseInputs();
+  resetGame();
+  state = "playing";
+  startEl.classList.add("hidden");
+  overEl.classList.add("hidden");
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+}
+
+function finishGame() {
+  state = "over";
+  overSince = time;
+  const final = score();
+  const isRecord = final > best;
+  if (isRecord) { best = final; saveBest(best); }
+  document.getElementById("overTitle").textContent = isRecord ? "New best! Legendary bladder!" : "Ahhh... relief!";
+  document.getElementById("finalScore").textContent = final;
+  document.getElementById("breakdown").textContent =
+    "Farthest " + farthest.toFixed(1) + " m × 10 = " + Math.round(farthest * 10) +
+    "  •  Targets (" + hits + ") +" + bonus;
+  document.getElementById("finalBest").textContent = best;
+  overEl.classList.remove("hidden");
+  sfx.over();
+}
+
+/* ---------- Update ---------- */
+function popup(x, y, text, color) { popups.push({ x, y, text, color, life: 1.4 }); }
+
+function splash(x, y, n) {
+  for (let i = 0; i < n && splashes.length < 220; i++) {
+    splashes.push({ x, y, vx: rand(-1.6, 1.6), vy: rand(0.8, 3.2), life: rand(0.25, 0.55) });
+  }
+}
+
+function emitDrop(age) {
+  const a = (angle + rand(-0.2, 0.2)) * Math.PI / 180;
+  const v = launchSpeed() * rand(0.997, 1.003);
+  const vx = Math.cos(a) * v, vy = Math.sin(a) * v;
+  drops.push({ x: WAIST_X + vx * age, y: WAIST_Y + vy * age, vx, vy, burst: burstId, dead: false });
+}
+
+function hitTarget(t) {
+  const refill = Math.max(2, 9 - hits);     // shrinking refill keeps rounds finite
+  hits++;
+  bonus += t.type.points;
+  meter = Math.min(100, meter + refill);
+  popup(t.x, t.type.h + 1.1, "+" + t.type.points + " " + t.type.name + "!", "#ffe53b");
+  popup(t.x, t.type.h + 0.3, "+" + refill + "% water", "#8fe3ff");
+  splash(t.x, t.type.h * objK, 24);
+  t.wait = 2;
+  t.wet = 0;
+  sfx.hit();
+}
+
+function update(dt) {
+  time += dt;
+
+  if (state === "playing" || state === "ending") {
+    clock += dt;
+    windTimer -= dt;
+    if (windTimer <= 0) { windGoal = rand(-2.2, 2.2); windTimer = rand(3, 5); }
+    windNow += (windGoal - windNow) * Math.min(1, dt * 1.5);
+  }
+
+  if (state === "playing") {
+    const dir = (upHeld ? 1 : 0) - (downHeld ? 1 : 0);
+    angle = clamp(angle + dir * 55 * dt, MIN_ANGLE, MAX_ANGLE);
+  }
+
+  const pouring = state === "playing" && holding() && meter > 0;
+  if (pouring) {
+    if (!wasPouring) burstId++;
+    emitAcc += dt * EMIT_RATE;
+    while (emitAcc >= 1) { emitAcc -= 1; emitDrop(emitAcc / EMIT_RATE); }
+    meter -= DRAIN * dt;
+    if (meter <= 0) { meter = 0; state = "ending"; endTimer = 0; releaseInputs(); }
+  }
+  wasPouring = pouring;
+  setStreamSound(pouring, pouring ? pressure() : 0);
+
+  for (const t of targets) {
+    t.wobble = Math.max(0, t.wobble - dt * 3);
+    t.grow = Math.min(1, t.grow + dt * 3);
+    if (t.wait > 0) {
+      t.wait -= dt;
+      if (t.wait <= 0) Object.assign(t, makeTarget(t.type));
+    } else {
+      t.wet = Math.max(0, t.wet - dt * 8);
+    }
+  }
+
+  for (const d of drops) {
+    d.vx += windNow * dt;
+    d.vy -= G * dt;
+    d.x += d.vx * dt;
+    d.y += d.vy * dt;
+
+    if (d.vy < 0) {
+      for (const t of targets) {
+        if (t.wait <= 0 && Math.abs(d.x - t.x) < t.type.w * objK * scale / sx / 2 && d.y <= t.type.h * objK && d.y > 0) {
+          d.dead = true;
+          t.wet += 1;
+          t.wobble = 1;
+          splash(d.x, t.type.h * objK, 1);
+          sfx.plink();
+          farthest = Math.max(farthest, d.x);
+          if (t.wet >= HITS_NEEDED) hitTarget(t);
+          break;
+        }
+      }
+    }
+    if (!d.dead && d.y <= 0) {
+      d.dead = true;
+      farthest = Math.max(farthest, d.x);
+      if (Math.random() < 0.45) splash(d.x, 0.02, 2);
+      sfx.plink();
+    }
+  }
+  drops = drops.filter(d => !d.dead);
+
+  if (!newBestShown && best > 0 && state !== "start" && score() > best) {
+    newBestShown = true;
+    popup(Math.max(3, farthest * 0.6), 3.5, "NEW BEST!", "#ff9ee5");
+  }
+
+  for (const s of splashes) {
+    s.vy -= G * dt;
+    s.x += s.vx * dt;
+    s.y = Math.max(0, s.y + s.vy * dt);
+    s.life -= dt;
+  }
+  splashes = splashes.filter(s => s.life > 0);
+
+  for (const p of popups) { p.life -= dt; p.y += dt * 0.7; }
+  popups = popups.filter(p => p.life > 0);
+
+  if (state === "ending") {
+    endTimer += dt;
+    if (!reliefStarted && drops.length === 0) { reliefStarted = true; endTimer = 0; sfx.relief(); }
+    if (reliefStarted && endTimer > 2.2) finishGame();
+  }
+
+  updateCamera(dt);
+}
+
+function updateCamera(dt) {
+  let wantW = 11, wantH = 5;
+  for (const d of drops) {
+    wantW = Math.max(wantW, d.x * 1.12 + 1);
+    wantH = Math.max(wantH, d.y + 1);
+    // predict where this droplet is heading so the zoom starts early
+    if (d.vy > 0) wantH = Math.max(wantH, d.y + d.vy * d.vy / (2 * G) + 0.6);
+    const fall = (d.vy + Math.sqrt(d.vy * d.vy + 2 * G * Math.max(0, d.y))) / G;
+    wantW = Math.max(wantW, (d.x + d.vx * fall + 0.5 * windNow * fall * fall) * 1.12 + 0.5);
+  }
+  wantW = Math.min(wantW, 30);
+  camW += (wantW - camW) * Math.min(1, dt * (wantW > camW ? 2.8 : 0.6));
+  camH += (wantH - camH) * Math.min(1, dt * (wantH > camH ? 2.8 : 0.6));
+  computeScale();
+}
+
+function hudHeight() { return safe.t + 112; }
+
+function computeScale() {
+  // Upright phones are narrow, so squeeze distances sideways and keep the characters big.
+  const portrait = H > W;
+  const fitX = (W - marginX - safe.r - 12) / camW;
+  const fitY = (groundY - hudHeight()) / camH;
+  sx = Math.max(4, Math.min(fitX, fitY));
+  scale = Math.max(4, Math.min(fitY, sx * (portrait ? 2 : 1)));
+  objK = portrait ? 0.75 : 1;
+  originX = marginX + WAIST_X * (scale - sx); // keeps the stream attached to the waist
+}
+
+function toX(x) { return originX + x * sx; }
+function toY(y) { return groundY - y * scale; }
+
+/* ---------- Drawing ---------- */
+function resize() {
+  W = Math.max(1, window.innerWidth);
+  H = Math.max(1, window.innerHeight);
+  DPR = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.round(W * DPR);
+  canvas.height = Math.round(H * DPR);
+  canvas.style.width = W + "px";
+  canvas.style.height = H + "px";
+  const cs = getComputedStyle(safeEl);
+  safe = { t: parseFloat(cs.paddingTop) || 0, r: parseFloat(cs.paddingRight) || 0,
+           b: parseFloat(cs.paddingBottom) || 0, l: parseFloat(cs.paddingLeft) || 0 };
+  groundY = Math.round(H - Math.max(56, H * (H > W ? 0.22 : 0.17)) - safe.b);
+  marginX = safe.l + clamp(W * 0.09, 34, 110);
+  skyGradient = ctx.createLinearGradient(0, 0, 0, groundY);
+  skyGradient.addColorStop(0, "#0b0a2a");
+  skyGradient.addColorStop(0.55, "#1e1656");
+  skyGradient.addColorStop(1, "#4a2a7a");
+  stars = [];
+  const count = Math.round(clamp(W * H / 6500, 50, 180));
+  for (let i = 0; i < count; i++) {
+    stars.push({ x: Math.random() * W, y: Math.random() * groundY * 0.8, r: rand(0.5, 1.7), p: rand(0, 6.28) });
+  }
+  computeScale();
+}
+
+function circle(x, y, r, color) {
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function line(points, width, color) {
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.beginPath();
+  ctx.moveTo(points[0], points[1]);
+  for (let i = 2; i < points.length; i += 2) ctx.lineTo(points[i], points[i + 1]);
+  ctx.stroke();
+}
+
+function text(str, x, y, size, color, align) {
+  ctx.font = "bold " + size + "px 'Trebuchet MS', sans-serif";
+  ctx.textAlign = align || "left";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawBackground() {
+  ctx.fillStyle = skyGradient;
+  ctx.fillRect(0, 0, W, H);
+
+  for (const s of stars) {
+    ctx.globalAlpha = 0.45 + 0.45 * Math.sin(time * 1.6 + s.p);
+    circle(s.x, s.y, s.r, "#eef0ff");
+  }
+  ctx.globalAlpha = 1;
+
+  // moon
+  const mr = clamp(Math.min(W, H) * 0.065, 20, 48);
+  const mx = W * 0.77, my = Math.max(hudHeight() + mr, H * 0.24);
+  ctx.globalAlpha = 0.13; circle(mx, my, mr * 1.7, "#fff4c2"); ctx.globalAlpha = 1;
+  circle(mx, my, mr, "#fff1b8");
+  circle(mx + mr * 0.45, my - mr * 0.3, mr * 0.17, "#ecd994");
+  circle(mx + mr * 0.2, my + mr * 0.55, mr * 0.11, "#ecd994");
+  // the moon watches, and is embarrassed while the stream is running
+  const shy = wasPouring;
+  ctx.strokeStyle = "#7a6530"; ctx.lineWidth = 2;
+  for (const ex of [-0.4, 0.1]) {
+    ctx.beginPath();
+    if (shy) ctx.arc(mx + ex * mr, my - mr * 0.05, mr * 0.11, 0.1, Math.PI - 0.1);
+    else ctx.arc(mx + ex * mr, my - mr * 0.05, mr * 0.07, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  ctx.beginPath(); ctx.arc(mx - mr * 0.15, my + mr * 0.25, mr * 0.13, 0, shy ? Math.PI * 2 : Math.PI); ctx.stroke();
+  if (shy) { ctx.globalAlpha = 0.5; circle(mx - mr * 0.6, my + mr * 0.18, mr * 0.14, "#ff8fa8"); ctx.globalAlpha = 1; }
+
+  // layered hills with gentle zoom parallax
+  const zoom = clamp((camW - 11) / 19, 0, 1);
+  const layers = [
+    { color: "#35216b", base: 0.27, amp: 0.07, freq: 2.1, shift: 0.5 },
+    { color: "#271a58", base: 0.17, amp: 0.055, freq: 3.2, shift: 2.4 },
+    { color: "#1b1344", base: 0.075, amp: 0.035, freq: 4.6, shift: 4.1 }
+  ];
+  layers.forEach((l, i) => {
+    const squeeze = 1 - zoom * (0.1 + i * 0.08);
+    ctx.fillStyle = l.color;
+    ctx.beginPath();
+    ctx.moveTo(0, groundY);
+    for (let px = 0; px <= W + 8; px += 8) {
+      const u = ((px - W / 2) / Math.max(W, 700)) / squeeze;
+      const h = (l.base + l.amp * Math.sin(u * l.freq * 6.28 + l.shift) +
+                 l.amp * 0.4 * Math.sin(u * l.freq * 13 + l.shift * 3)) * groundY * squeeze;
+      ctx.lineTo(px, groundY - h);
+    }
+    ctx.lineTo(W + 8, groundY);
+    ctx.closePath();
+    ctx.fill();
+  });
+}
+
+function drawGround() {
+  ctx.fillStyle = "#120d30";
+  ctx.fillRect(0, groundY, W, H - groundY);
+  ctx.fillStyle = "#5b43a0";
+  ctx.fillRect(0, groundY, W, 4);
+  const step = sx < 22 ? 5 : 2;
+  for (let m = step; toX(m) < W; m += step) {
+    line([toX(m), groundY + 5, toX(m), groundY + 13], 2, "#8d7ae0");
+    text(m + "m", toX(m), groundY + 24, 12, "#bdb6ee", "center");
+  }
+  if (farthest > 0.5 && state !== "start") {
+    const fx = toX(farthest);
+    line([fx, groundY, fx, groundY - 26], 2, "#eef0ff");
+    ctx.fillStyle = "#ff6fb5";
+    ctx.beginPath(); ctx.moveTo(fx, groundY - 26); ctx.lineTo(fx + 15, groundY - 21); ctx.lineTo(fx, groundY - 16); ctx.fill();
+  }
+}
+
+function drawTarget(t) {
+  if (t.wait > 0) return;
+  const s = scale * objK * (0.3 + 0.7 * t.grow);
+  const w = t.type.w * s, h = t.type.h * s;
+  ctx.save();
+  ctx.translate(toX(t.x), groundY);
+  ctx.rotate(Math.sin(time * 28) * 0.09 * t.wobble);
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = "#0d0926";
+  ctx.lineWidth = Math.max(1.5, s * 0.06);
+
+  function shape(points, color) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(points[0] * w, points[1] * h);
+    for (let i = 2; i < points.length; i += 2) ctx.lineTo(points[i] * w, points[i + 1] * h);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+  }
+
+  if (t.type.kind === "bucket") {
+    ctx.beginPath(); ctx.ellipse(0, -h, w * 0.5, h * 0.35, 0, Math.PI, Math.PI * 2); ctx.strokeStyle = "#cfd6f5"; ctx.stroke();
+    ctx.strokeStyle = "#0d0926";
+    shape([-0.5, -1, 0.5, -1, 0.36, 0, -0.36, 0], "#8fa3d9");
+    shape([-0.5, -1, 0.5, -1, 0.48, -0.86, -0.48, -0.86], "#c5d0f2");
+    shape([-0.43, -0.45, 0.43, -0.45, 0.41, -0.33, -0.41, -0.33], "#6a7cb8");
+  } else if (t.type.kind === "pot") {
+    const fy = -h;
+    line([0, fy * 0.7, -w * 0.05, fy * 1.6], Math.max(2, s * 0.08), "#5ccf7a");
+    for (let i = 0; i < 5; i++) {
+      const a = i * 1.2566 + time * 0.5;
+      circle(-w * 0.05 + Math.cos(a) * w * 0.17, fy * 1.6 + Math.sin(a) * w * 0.17, w * 0.13, "#ff77b0");
+    }
+    circle(-w * 0.05, fy * 1.6, w * 0.11, "#ffe53b");
+    shape([-0.38, -0.8, 0.38, -0.8, 0.27, 0, -0.27, 0], "#d9704a");
+    shape([-0.5, -1, 0.5, -1, 0.5, -0.76, -0.5, -0.76], "#f08a5d");
+  } else {
+    shape([-0.5, -1, 0.5, -1, 0.5, 0, -0.5, 0], "#c9ced9");
+    shape([-0.5, -0.76, 0.5, -0.76, 0.5, -0.24, -0.5, -0.24], "#e8505b");
+    circle(0, -h * 0.5, w * 0.18, "#fff1b8");
+    line([-w * 0.5, -h * 0.9, w * 0.5, -h * 0.9], Math.max(1, s * 0.04), "#7d8497");
+  }
+  ctx.restore();
+
+  const labelY = groundY - t.type.h * scale * objK * (t.type.kind === "pot" ? 1.95 : 1) - 14;
+  text("+" + t.type.points, toX(t.x), labelY, 13, "#fff6a8", "center");
+  if (t.wet > 0) {
+    const bw = Math.max(28, w);
+    ctx.fillStyle = "#0d0926"; ctx.fillRect(toX(t.x) - bw / 2, labelY - 15, bw, 5);
+    ctx.fillStyle = "#ffe53b"; ctx.fillRect(toX(t.x) - bw / 2, labelY - 15, bw * Math.min(1, t.wet / HITS_NEEDED), 5);
+  }
+}
+
+// little signposts for targets that are beyond the right edge
+function drawOffscreen() {
+  let row = 0;
+  for (const t of targets) {
+    if (t.wait > 0 || toX(t.x) < W - 8) continue;
+    const y = groundY - 20 - row * 26;
+    ctx.fillStyle = "rgba(20,14,55,.85)";
+    roundRect(W - safe.r - 88, y - 11, 82, 22, 11); ctx.fill();
+    text(t.type.name + " " + Math.round(t.x) + "m ›", W - safe.r - 47, y, 12, "#fff6a8", "center");
+    row++;
+  }
+}
+
+function drawStickman() {
+  const s = scale;
+  const relief = state === "ending" && reliefStarted || state === "over";
+  const pushing = wasPouring;
+  const shake = state === "ending" && reliefStarted && endTimer < 1.6 ? Math.sin(time * 55) * 0.07 * (1 - endTimer / 1.6) : 0;
+  const lean = pushing ? -0.08 - pressure() * 0.08 : 0;
+  const bob = pushing || relief ? 0 : Math.sin(time * 2.5) * 0.02;
+  const P = (x, y) => [toX(0) + (x + shake * (y / 2)) * s, toY(y)];
+
+  const hip = P(0, 0.95), neck = P(lean, 1.75 + bob);
+  const head = P(lean * 1.3 + (relief ? -0.08 : 0), 2.08 + bob);
+  const waist = P(WAIST_X, WAIST_Y);
+  const lw = Math.max(2.5, s * 0.1);
+  const r = Math.max(6, s * 0.31);
+
+  // soft moonlit outline keeps the black figure readable against the night
+  for (const pass of [{ extra: 4, color: "#a99af0" }, { extra: 0, color: "#000000" }]) {
+    const w = lw + pass.extra;
+    line([...P(-0.25, 0), ...P(-0.14, 0.5), ...hip, ...P(0.18, 0.5), ...P(0.25, 0)], w, pass.color);
+    line([...P(-0.25, 0), ...P(-0.05, 0)], w, pass.color);
+    line([...P(0.25, 0), ...P(0.46, 0)], w, pass.color);
+    line([...hip, ...neck], w, pass.color);
+    line([...P(lean, 1.62 + bob), ...P(-0.3, 1.28), ...waist], w, pass.color);
+    circle(head[0], head[1], r + pass.extra / 2, pass.color);
+  }
+  // face (white so it reads on the black head)
+  const ex = head[0] + r * 0.45, ey = head[1] - r * 0.18;
+  const er = Math.max(1.3, r * 0.17);
+  if (relief) {
+    line([ex - er * 1.6, ey, ex, ey - er * 1.4, ex + er * 1.6, ey], Math.max(1, r * 0.12), "#fff");
+    line([ex - er * 2.2, head[1] + r * 0.35, ex - er * 0.6, head[1] + r * 0.55, ex + er, head[1] + r * 0.3], Math.max(1, r * 0.12), "#fff");
+  } else {
+    circle(ex, ey, er, "#fff");
+    if (pushing) {
+      line([ex - er * 2, ey - er * 2.4, ex + er * 1.5, ey - er * 1.4], Math.max(1, r * 0.1), "#fff");
+      circle(ex, head[1] + r * 0.42, er * 1.1, "#fff");
+    } else {
+      line([ex - er * 2, head[1] + r * 0.42, ex + er, head[1] + r * 0.42], Math.max(1, r * 0.1), "#fff");
+    }
+  }
+  if (pushing && pressure() > 0.75) {
+    circle(head[0] - r * 1.35, head[1] - r * 0.5 + (time * 30 % 8), Math.max(2, r * 0.18), "#8fe3ff");
+  }
+  if (state === "ending" && reliefStarted) {
+    const bx = Math.max(safe.l + 62, head[0] + 30), by = head[1] - r - 30;
+    ctx.fillStyle = "#eef0ff";
+    roundRect(bx - 56, by - 18, 112, 36, 18); ctx.fill();
+    ctx.beginPath(); ctx.moveTo(bx - 24, by + 16); ctx.lineTo(head[0] + r * 0.4, head[1] - r - 4); ctx.lineTo(bx - 6, by + 16); ctx.fill();
+    text("Ahhhh~ ♪", bx, by, 18, "#2a1c60", "center");
+    for (let i = 0; i < 5; i++) {
+      const a = time * 3 + i * 1.256, d = r * 2.1;
+      text("✦", head[0] + Math.cos(a) * d, head[1] + Math.sin(a) * d * 0.7 + r, 13, "#ffe53b", "center");
+    }
+  }
+
+  // aim guide
+  if (state === "playing") {
+    const real = angle * Math.PI / 180;
+    const a = Math.atan2(Math.sin(real) * scale, Math.cos(real) * sx), len = Math.max(38, s * 1.6);
+    ctx.setLineDash([3, 6]);
+    line([waist[0], waist[1], waist[0] + Math.cos(a) * len, waist[1] - Math.sin(a) * len], 2, "rgba(238,240,255,.55)");
+    ctx.setLineDash([]);
+    text(Math.round(angle) + "°", waist[0] + Math.cos(a) * (len + 16), waist[1] - Math.sin(a) * (len + 16), 13, "#eef0ff", "center");
+  }
+}
+
+function drawWater() {
+  const width = Math.max(2.5, scale * 0.11);
+  const gap = scale * 1.2;
+  ctx.strokeStyle = "#ffe21f";
+  ctx.lineWidth = width;
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  for (let i = 1; i < drops.length; i++) {
+    const a = drops[i - 1], b = drops[i];
+    const ax = toX(a.x), ay = toY(a.y), bx = toX(b.x), by = toY(b.y);
+    if (a.burst === b.burst && Math.abs(ax - bx) < gap && Math.abs(ay - by) < gap) {
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+    }
+  }
+  // join the newest droplet to the waist while the stream is running
+  if (wasPouring && drops.length) {
+    const d = drops[drops.length - 1];
+    ctx.moveTo(toX(WAIST_X), toY(WAIST_Y));
+    ctx.lineTo(toX(d.x), toY(d.y));
+  }
+  ctx.stroke();
+  for (let i = 0; i < drops.length; i += 3) circle(toX(drops[i].x), toY(drops[i].y), width * 0.65, "#fff27a");
+  for (const s of splashes) {
+    ctx.globalAlpha = Math.min(1, s.life * 3);
+    circle(toX(s.x), toY(s.y), Math.max(1.5, width * 0.45), "#ffe853");
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawPopups() {
+  ctx.lineJoin = "round";
+  for (const p of popups) {
+    ctx.globalAlpha = Math.min(1, p.life * 2);
+    const x = clamp(toX(p.x), 76, W - 76), y = Math.max(hudHeight() + 8, toY(p.y));
+    ctx.font = "bold 18px 'Trebuchet MS', sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.strokeStyle = "#1a1145"; ctx.lineWidth = 5; ctx.strokeText(p.text, x, y);
+    ctx.fillStyle = p.color; ctx.fillText(p.text, x, y);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawBar(x, y, w, h, frac, color) {
+  ctx.fillStyle = "rgba(12,8,40,.75)";
+  roundRect(x, y, w, h, h / 2); ctx.fill();
+  if (frac > 0.01) {
+    ctx.fillStyle = color;
+    roundRect(x, y, Math.max(h, w * frac), h, h / 2); ctx.fill();
+  }
+  ctx.strokeStyle = "#8d7ae0"; ctx.lineWidth = 2;
+  roundRect(x, y, w, h, h / 2); ctx.stroke();
+}
+
+function drawHUD() {
+  const left = safe.l + 12, right = W - safe.r - 12, top = safe.t + 10;
+  const barW = Math.min(230, W * 0.46);
+
+  text("WATER " + Math.ceil(meter) + "%", left, top + 8, 13, "#eef0ff");
+  const low = meter < 25 && Math.sin(time * 10) > 0;
+  drawBar(left, top + 18, barW, 16, meter / 100, low ? "#ff6f8f" : "#54c7ff");
+  text("PRESSURE", left, top + 48, 11, "#bdb6ee");
+  drawBar(left, top + 57, barW, 9, pressure(), "#ffe53b");
+
+  text("SCORE " + score(), right, top + 10, 21, "#fff6a8", "right");
+  text("Best " + Math.max(best, score()), right, top + 33, 13, "#bdb6ee", "right");
+  text("Distance " + farthest.toFixed(1) + " m", right, top + 54, 14, "#eef0ff", "right");
+
+  // wind arrow
+  const cy = top + 84;
+  const strength = Math.abs(windNow);
+  text("WIND", left, cy, 13, "#bdb6ee");
+  const cx = left + 78;
+  if (strength < 0.2) {
+    text("calm", cx, cy, 14, "#eef0ff", "center");
+  } else {
+    const dir = Math.sign(windNow), len = 14 + strength * 13;
+    const tip = cx + dir * len / 2, tail = cx - dir * len / 2;
+    const col = dir > 0 ? "#8dffb0" : "#ff9a9a";
+    line([tail, cy, tip, cy], 4, col);
+    line([tip - dir * 8, cy - 7, tip, cy, tip - dir * 8, cy + 7], 4, col);
+  }
+  text(strength.toFixed(1) + (strength < 0.2 ? "" : windNow > 0 ? " tailwind" : " headwind"), left + 122, cy, 13, "#eef0ff");
+
+  if (state === "playing" && !holding() && drops.length === 0) {
+    const y = Math.min(H - safe.b - 22, groundY + 46);
+    text("HOLD to splash • DRAG ↕ to aim", W / 2 - 14, y, W < 360 ? 13 : 15, "#eef0ff", "center");
+  }
+}
+
+function render() {
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  drawBackground();
+  drawGround();
+  for (const t of targets) drawTarget(t);
+  drawStickman();
+  drawWater();
+  drawPopups();
+  if (state === "playing" || state === "ending") {
+    drawOffscreen();
+    drawHUD();
+  }
+}
+
+/* ---------- Input ---------- */
+canvas.addEventListener("pointerdown", e => {
+  e.preventDefault();
+  initAudio();
+  if (state !== "playing" || pointerId !== null) return;
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  pointerId = e.pointerId;
+  lastPointerY = e.clientY;
+  try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* capture is optional */ }
+});
+
+canvas.addEventListener("pointermove", e => {
+  if (e.pointerId !== pointerId) return;
+  e.preventDefault();
+  // dragging about 40% of the screen height sweeps the whole angle range
+  const perPixel = (MAX_ANGLE - MIN_ANGLE) / clamp(H * 0.4, 140, 360);
+  angle = clamp(angle + (lastPointerY - e.clientY) * perPixel, MIN_ANGLE, MAX_ANGLE);
+  lastPointerY = e.clientY;
+});
+
+function endPointer(e) { if (e.pointerId === pointerId) pointerId = null; }
+canvas.addEventListener("pointerup", endPointer);
+canvas.addEventListener("pointercancel", endPointer);
+canvas.addEventListener("lostpointercapture", endPointer);
+
+window.addEventListener("keydown", e => {
+  if (e.code === "Space") {
+    e.preventDefault();
+    if (e.repeat) return;
+    initAudio();
+    if (state === "start") startGame();
+    else if (state === "over") { if (time - overSince > 0.6) startGame(); }
+    else if (state === "playing") spaceHeld = true;
+  } else if (e.code === "ArrowUp") { e.preventDefault(); upHeld = true; }
+  else if (e.code === "ArrowDown") { e.preventDefault(); downHeld = true; }
+});
+
+window.addEventListener("keyup", e => {
+  if (e.code === "Space") { e.preventDefault(); spaceHeld = false; }
+  else if (e.code === "ArrowUp") upHeld = false;
+  else if (e.code === "ArrowDown") downHeld = false;
+});
+
+window.addEventListener("blur", releaseInputs);
+document.addEventListener("visibilitychange", () => {
+  releaseInputs();
+  if (audio) {
+    if (document.hidden) audio.suspend().catch(() => {});
+    else audio.resume().catch(() => {});
+  }
+});
+document.addEventListener("touchmove", e => {
+  if (!e.target.closest(".screen")) e.preventDefault();
+}, { passive: false });
+document.addEventListener("touchend", () => { if (audio && audio.state !== "running") initAudio(); });
+document.addEventListener("contextmenu", e => e.preventDefault());
+
+document.getElementById("playBtn").addEventListener("click", startGame);
+document.getElementById("againBtn").addEventListener("click", () => {
+  if (time - overSince > 0.4) startGame();
+});
+muteBtn.addEventListener("click", () => {
+  muted = !muted;
+  initAudio();
+  if (master) master.gain.value = muted ? 0 : 0.6;
+  muteBtn.textContent = muted ? "OFF" : "SFX";
+  muteBtn.blur();
+});
+
+window.addEventListener("resize", resize);
+window.addEventListener("orientationchange", () => setTimeout(resize, 200));
+
+/* ---------- Main loop ---------- */
+let lastFrame = null, accumulator = 0;
+function frame(now) {
+  if (lastFrame === null) lastFrame = now;
+  accumulator += Math.min(0.05, Math.max(0, (now - lastFrame) / 1000));
+  lastFrame = now;
+  while (accumulator >= STEP) { update(STEP); accumulator -= STEP; }
+  render();
+  requestAnimationFrame(frame);
+}
+
+document.getElementById("startBest").textContent = best;
+resetGame();
+resize();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
